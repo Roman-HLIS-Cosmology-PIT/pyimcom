@@ -2,7 +2,74 @@
 
 import furry_parakeet.pyimcom_croutines as pcr
 import numpy as np
-from pyimcom.routine import gridD5512C, iD5512C, iD5512C_sym, lakernel1, lsolve_sps
+from pyimcom.routine import build_reduced_T_wrap, gridD5512C, iD5512C, iD5512C_sym, lakernel1, lsolve_sps
+
+
+def test_build_reduced_T_wrap():
+    """Tests multi-node method."""
+
+    # build parameters. this is a simple 1D example for interpolation
+    n = 12
+    m = 11
+    nv = 3
+    sigma = 0.9
+    knode = np.logspace(-5, -3, nv)
+    x_in = np.linspace(0, n - 1, n)
+    x_out = np.linspace(0, n - 1, m)
+
+    # the matrices
+    A = np.exp(-0.25 / sigma**2 * (x_in[None, :] - x_in[:, None]) ** 2)
+    mBhalf = np.exp(-0.25 / sigma**2 * (x_in[None, :] - x_out[:, None]) ** 2)
+
+    # now the intermediate products
+    Tp = np.zeros((m, n, nv))
+    for iv in range(nv):
+        Tp[..., iv] = np.linalg.solve(A + knode[iv] * np.identity(n), mBhalf.T).T
+    D = np.zeros((m, nv))
+    for iv in range(nv):
+        for a in range(m):
+            D[a, iv] = np.dot(mBhalf[a], Tp[a, :, iv])
+    N = np.zeros((m, nv, nv))
+    for a in range(m):
+        for i in range(n):
+            N[a, :, :] += np.outer(Tp[a, i, :], Tp[a, i, :])
+    E = D[:, None, :] - knode[None, :, None] * N
+
+    # feed to wrap function
+    kappa = np.zeros(m)
+    Sigma = np.zeros(m)
+    UC = np.zeros(m)
+    w = np.zeros(m * nv)
+    build_reduced_T_wrap(N.ravel(), D.ravel(), E.ravel(), knode, 1.0e-5, 1.0, kappa, Sigma, UC, w)
+    w = w.reshape((m, nv))
+
+    assert 9.9e-4 < kappa[0] < 1.01e-3
+    assert 9.9e-4 < kappa[-1] < 1.01e-3
+    assert np.all(np.abs(kappa[1:-1] * 1.0e5 - 1.0) < 0.01)
+    assert np.allclose(
+        Sigma,
+        np.array(
+            [
+                0.99177747,
+                0.91414705,
+                0.9060081,
+                0.90559516,
+                0.90513381,
+                0.90478349,
+                0.90513381,
+                0.90559516,
+                0.9060081,
+                0.91414705,
+                0.99177747,
+            ]
+        ),
+        atol=0.005,
+    )
+
+    arr = np.zeros((m, nv), dtype=np.int16)
+    arr[0, -1] = arr[-1, -1] = 1
+    arr[1:-1, 0] = 1
+    assert np.all(np.round(10 * w).astype(np.int16) == 10 * arr)
 
 
 def test_interp():
