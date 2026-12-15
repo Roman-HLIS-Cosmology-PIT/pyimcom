@@ -1,15 +1,28 @@
+import shutil
 import urllib.request
+from pathlib import Path
 
 import galsim
 import numpy as np
 from astropy.io import fits
 from astropy.wcs import WCS
+from pyimcom.compress.compressutils import CompressedOutput
+from pyimcom.compress.compressutils_wrapper import compress_one_block
 from pyimcom.meta.distortimage import MetaMosaic, shearimage_to_fits
 from pyimcom.meta.ginterp import MultiInterp
 
 EXAMPLE_FILE = (
     "https://github.com/Roman-HLIS-Cosmology-PIT/pyimcom/wiki/test-files/compressiontest_F_02_11.fits"
 )
+
+# The methods to compress the indicated layers.
+LAYER_PARS_DIC = {
+    "gsstar": {"VMIN": -1.0 / 64.0, "VMAX": 7.0 / 64.0, "BITKEEP": 20, "DIFF": True, "SOFTBIAS": -1},
+    "nstar": {"VMIN": -1500.0, "VMAX": 10500.0, "BITKEEP": 20, "DIFF": True, "SOFTBIAS": -1},
+    "gsext": {"VMIN": -1.0 / 64.0, "VMAX": 7.0 / 64.0, "BITKEEP": 20, "DIFF": True, "SOFTBIAS": -1},
+    "whitenoise": {"VMIN": -8.0, "VMAX": 8.0, "BITKEEP": 14, "DIFF": True, "SOFTBIAS": -1},
+    "1fnoise": {"VMIN": -32.0, "VMAX": 32.0, "BITKEEP": 14, "DIFF": True, "SOFTBIAS": -1},
+}
 
 
 def test_MultiInterp_is_successful():
@@ -99,8 +112,27 @@ def test_metamosaic(tmp_path):
     urllib.request.urlretrieve(EXAMPLE_FILE, tmp_dir + "/test_F_02_11.fits")
     mosaic = MetaMosaic(tmp_dir + "/test_F_02_11.fits", bbox=[2, 3, 11, 12], verbose=True)
 
+    # check legacy method
+    shutil.copy(tmp_dir + "/test_F_02_11.fits", tmp_dir + "/test_F_02_11_map.fits")
+    m2 = MetaMosaic(tmp_dir + "/test_F_02_11_map.fits", bbox=[2, 3, 11, 12], verbose=True)
+    assert np.allclose(m2.in_image, mosaic.in_image)
+    del m2
+    Path(tmp_dir + "/test_F_02_11_map.fits").unlink(missing_ok=False)
+
+    # check extraction from a compressed image
+    with CompressedOutput(tmp_dir + "/test_F_02_11.fits") as f:
+        ccfg = f.cfg
+    ccfg.outstem = tmp_dir + "/test_F"
+    fcprs = compress_one_block(ccfg, LAYER_PARS_DIC, 2, 11)
+    assert fcprs == tmp_dir + "/test_F_02_11.cpr.fits.gz"
+    m2 = MetaMosaic(fcprs, bbox=[2, 3, 11, 12], verbose=True, extpix=-2)
+    assert np.shape(m2.in_image) == (9, 1148, 1148)
+    assert np.allclose(m2.in_image[0, 100:200, 100:200], mosaic.in_image[0, 1254:1354, 1254:1354])
+    del m2
+    Path(fcprs).unlink(missing_ok=False)
+
     # mask a region
-    mosaic.mask_caps([9.686], [-44.110], [0.0005])
+    mosaic.mask_caps([9.686, 11.0], [-44.110, -40.0], [0.0005, 0.01])
 
     # these don't actually apply a cut, but verify we don't break anything
     mosaic.mask_fidelity_cut(0.0)
@@ -123,6 +155,16 @@ def test_metamosaic(tmp_path):
         verbose=True,
     )
     shearimage_to_fits(im0, tmp_dir + "/xdist.fits", overwrite=True)
+
+    im_layer0 = mosaic.shearimage(
+        1200,
+        jac=[[np.cos(rot), np.sin(rot)], [-np.sin(rot), np.cos(rot)]],
+        psfgrow=1.02,
+        oversamp=1.0,
+        select_layers=np.array([0]),
+    )
+    assert np.allclose(im_layer0["image"], im0["image"][0])
+    del im_layer0
 
     # check the star in the file
     x_ = 694
@@ -185,3 +227,10 @@ def test_metamosaic(tmp_path):
         # these should be the same to machine precision
         diff = f_orig[0].data[0, layer_, wy:-wy, wx:-wx] - im2["image"][0, :, :]
         assert np.amax(np.abs(diff)) < 1e-7
+
+    # maskpix test --- this has to go last, it messes up the mosaic
+    tmask = np.abs(mosaic.in_image[0]) > 0.5
+    target = np.logical_or(tmask, mosaic.in_mask)
+    assert np.count_nonzero(target) > np.count_nonzero(mosaic.in_mask)
+    mosaic.maskpix(tmask)
+    assert np.all(target == mosaic.in_mask)
